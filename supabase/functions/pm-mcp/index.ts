@@ -429,23 +429,121 @@ const HANDLERS: Record<string, (a: Record<string, unknown>) => Promise<string>> 
 
 // ---------- JSON-RPC plumbing ----------
 
+// CORS is permissive: every surface here is already gated by the capability
+// secret in the path, so there is nothing origin-restriction would protect.
+const CORS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, mcp-protocol-version',
+};
+const json = (obj: unknown, status = 200, extra: Record<string, string> = {}) =>
+  new Response(JSON.stringify(obj), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...CORS, ...extra },
+  });
 const rpcResult = (id: unknown, result: unknown) =>
-  new Response(JSON.stringify({ jsonrpc: '2.0', id, result }), {
-    headers: { 'Content-Type': 'application/json' },
-  });
+  json({ jsonrpc: '2.0', id, result });
 const rpcError = (id: unknown, code: number, message: string) =>
-  new Response(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }), {
-    headers: { 'Content-Type': 'application/json' },
-  });
+  json({ jsonrpc: '2.0', id, error: { code, message } });
 
 Deno.serve(async (req: Request) => {
   const url = new URL(req.url);
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+
   const parts = url.pathname.replace(/^\/functions\/v1/, '').split('/').filter(Boolean);
   if (parts[0] !== 'pm-mcp' || !parts[1]) return new Response('Not found', { status: 404 });
-  if (!(await secretMatches(parts[1], 'mcp_secret'))) return new Response('Not found', { status: 404 });
+  const secret = parts[1];
+  if (!(await secretMatches(secret, 'mcp_secret'))) return new Response('Not found', { status: 404 });
 
+  // Supabase's gateway rewrites the Host header to an internal value
+  // (edge-runtime.supabase.com), so the public origin must come from
+  // x-forwarded-host, falling back to this project's known hostname. Getting this
+  // right matters: the OAuth metadata/endpoints we advertise below must be URLs
+  // the client can actually reach.
+  const host = req.headers.get('x-forwarded-host') ?? 'scypfjpovfmgzbdnpwpz.supabase.co';
+  const base = `https://${host}/functions/v1/pm-mcp/${secret}`;
+  const sub = parts.slice(2);
+
+  // ---------- OAuth 2.0 handshake ----------
+  // The MCP server needs no real OAuth — the secret in the URL is the auth — but
+  // the claude.ai connector flow insists on running OAuth discovery + Dynamic
+  // Client Registration before it will connect. These endpoints satisfy that flow
+  // (they are themselves gated by the capability secret) and rubber-stamp it: the
+  // access token is cosmetic, and the JSON-RPC handler below still authenticates
+  // purely on the path secret, so plain secret-only POST clients keep working.
+  if (sub[0] === '.well-known') {
+    if (sub[1] === 'oauth-protected-resource') {
+      return json({
+        resource: base,
+        authorization_servers: [base],
+        bearer_methods_supported: ['header'],
+        scopes_supported: ['mcp'],
+      });
+    }
+    if (sub[1] === 'oauth-authorization-server' || sub[1] === 'openid-configuration') {
+      return json({
+        issuer: base,
+        authorization_endpoint: `${base}/authorize`,
+        token_endpoint: `${base}/token`,
+        registration_endpoint: `${base}/register`,
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+        code_challenge_methods_supported: ['S256', 'plain'],
+        token_endpoint_auth_methods_supported: ['none'],
+        scopes_supported: ['mcp'],
+      });
+    }
+    return new Response('Not found', { status: 404, headers: CORS });
+  }
+  if (sub[0] === 'register' && req.method === 'POST') {
+    let body: Record<string, unknown> = {};
+    try { body = await req.json(); } catch { /* client metadata is optional to us */ }
+    return json({
+      client_id: 'pm-connector',
+      client_id_issued_at: Math.floor(Date.now() / 1000),
+      redirect_uris: (body.redirect_uris as string[]) ?? [],
+      token_endpoint_auth_method: 'none',
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      scope: 'mcp',
+    }, 201);
+  }
+  if (sub[0] === 'authorize' && req.method === 'GET') {
+    const redirectUri = url.searchParams.get('redirect_uri');
+    const state = url.searchParams.get('state');
+    // Only bounce back to https callbacks (or localhost for desktop) — no open redirect.
+    if (!redirectUri || !/^(https:\/\/|http:\/\/localhost(:|\/|$)|http:\/\/127\.0\.0\.1(:|\/|$))/.test(redirectUri)) {
+      return json({ error: 'invalid_request', error_description: 'valid redirect_uri required' }, 400);
+    }
+    const code = crypto.randomUUID();
+    const sep = redirectUri.includes('?') ? '&' : '?';
+    let loc = `${redirectUri}${sep}code=${encodeURIComponent(code)}`;
+    if (state !== null) loc += `&state=${encodeURIComponent(state)}`;
+    return new Response(null, { status: 302, headers: { Location: loc, ...CORS } });
+  }
+  if (sub[0] === 'token' && req.method === 'POST') {
+    return json({
+      access_token: crypto.randomUUID(),
+      token_type: 'Bearer',
+      expires_in: 31536000,
+      scope: 'mcp',
+    });
+  }
+
+  // ---------- MCP endpoint (base path) ----------
+  if (sub.length !== 0) return new Response('Not found', { status: 404, headers: CORS });
+
+  // A GET here is the client opening a server->client SSE stream. We don't offer
+  // SSE; answering with a 401 + resource metadata is what nudges OAuth-capable
+  // clients (claude.ai) into the discovery flow above instead of erroring.
+  if (req.method === 'GET') {
+    return new Response('Unauthorized', {
+      status: 401,
+      headers: { ...CORS, 'WWW-Authenticate': `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"` },
+    });
+  }
   if (req.method !== 'POST') {
-    return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST' } });
+    return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST', ...CORS } });
   }
 
   let msg: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
