@@ -534,9 +534,14 @@ Deno.serve(async (req: Request) => {
   if (sub.length !== 0) return new Response('Not found', { status: 404, headers: CORS });
 
   // A GET here is the client opening a server->client SSE stream. We don't offer
-  // SSE; answering with a 401 + resource metadata is what nudges OAuth-capable
-  // clients (claude.ai) into the discovery flow above instead of erroring.
+  // SSE. For an UNauthenticated GET, answer 401 + resource metadata to nudge
+  // OAuth-capable clients (claude.ai) into the discovery flow above. But once the
+  // client presents a token, never re-challenge: a second 401 reads as "token
+  // rejected" and the client drops the (working) tool list. Just report 405.
   if (req.method === 'GET') {
+    if (req.headers.get('authorization')) {
+      return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST', ...CORS } });
+    }
     return new Response('Unauthorized', {
       status: 401,
       headers: { ...CORS, 'WWW-Authenticate': `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"` },
